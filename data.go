@@ -163,6 +163,6 @@ func (d *DataService) SimulateQuote(from, to string, amount float64) (minAmount 
 		usd = usdRate(d.rates, to)
 	}
 	estimated = usd / usdRate(d.rates, to)
-	minAmount = 0.5 / usdRate(d.rates, to)
+	minAmount = 0.5 / usdRate(d.rates, from)
 	return minAmount, estimated
 }

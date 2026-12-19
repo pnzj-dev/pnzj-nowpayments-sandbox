@@ -32,6 +32,8 @@ func newTestServer(t *testing.T) (*fiber.App, *Store, Config) {
 	app.Post("/v1/payment", s.createPayment)
 	app.Get("/v1/payment/:id", s.getPayment)
 	app.Get("/v1/payment", s.listPayments)
+	app.Post("/v1/payout", s.createPayout)
+	app.Get("/v1/payout", s.listPayouts)
 	return app, store, cfg
 }
 
@@ -68,8 +70,8 @@ func TestCreateAndGetPayment(t *testing.T) {
 	}
 	var p map[string]any
 	_ = json.Unmarshal(body, &p)
-	if p["payment_status"] != "pending" {
-		t.Fatalf("expected pending, got %v", p["payment_status"])
+	if p["payment_status"] != "waiting" {
+		t.Fatalf("expected waiting, got %v", p["payment_status"])
 	}
 	id := strconv.FormatInt(int64(p["payment_id"].(float64)), 10)
 	code, body = get(t, app, "/v1/payment/"+id)
@@ -93,9 +95,10 @@ func TestPaymentMatchesSdkShape(t *testing.T) {
 	for _, f := range []string{
 		"purchase_id", "outcome_amount", "outcome_currency", "valid_until",
 		"amount_received", "type", "parent_payment_id", "payment_extra_ids",
+		"fee", "smart_contract", "time_limit", "burning_percent", "payout_hash", "payin_hash",
 	} {
 		if _, ok := p[f]; !ok {
-			t.Fatalf("payment response missing SDK field %q: %s", f, body)
+			t.Fatalf("payment response missing field %q: %s", f, body)
 		}
 	}
 	if p["purchase_id"] != "p-1" {
@@ -103,6 +106,33 @@ func TestPaymentMatchesSdkShape(t *testing.T) {
 	}
 	if p["type"] != "standard" {
 		t.Fatalf("expected type=standard, got %v", p["type"])
+	}
+}
+
+func TestCreatePayoutMatchesPostman(t *testing.T) {
+	app, _, _ := newTestServer(t)
+	code, body := post(t, app, "/v1/payout", `{"withdrawals":[{"address":"TAddr","currency":"trx","amount":200}]}`)
+	if code != 200 {
+		t.Fatalf("create payout status=%d body=%s", code, body)
+	}
+	var r map[string]any
+	_ = json.Unmarshal(body, &r)
+	if _, ok := r["id"].(string); !ok {
+		t.Fatalf("payout response missing string id: %s", body)
+	}
+	ws, ok := r["withdrawals"].([]any)
+	if !ok || len(ws) == 0 {
+		t.Fatalf("payout response missing withdrawals: %s", body)
+	}
+	w := ws[0].(map[string]any)
+	if _, ok := w["id"].(string); !ok {
+		t.Fatalf("withdrawal id should be a string: %s", body)
+	}
+	if _, ok := w["amount"].(string); !ok {
+		t.Fatalf("withdrawal amount should be a string: %s", body)
+	}
+	if w["status"] != "WAITING" {
+		t.Fatalf("withdrawal status should be WAITING, got %v", w["status"])
 	}
 }
 

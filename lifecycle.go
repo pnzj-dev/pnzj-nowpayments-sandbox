@@ -1,12 +1,20 @@
 package main
 
 import (
+	"encoding/json"
 	"log"
 	"time"
 )
 
-// Payment represents the simulated NOWPayments payment shape (matches the SDK
-// Payment type field-for-field).
+// Fee is the nested fee breakdown in payment IPN payloads.
+type Fee struct {
+	Currency      string  `json:"currency"`
+	DepositFee    float64 `json:"depositFee"`
+	WithdrawalFee float64 `json:"withdrawalFee"`
+	ServiceFee    float64 `json:"serviceFee"`
+}
+
+// Payment mirrors the NOWPayments payment shape (Postman collection).
 type Payment struct {
 	PaymentID              int64    `json:"payment_id"`
 	InvoiceID              *string  `json:"invoice_id"`
@@ -30,28 +38,43 @@ type Payment struct {
 	ValidUntil             *string  `json:"valid_until"`
 	ExpirationEstimateDate string   `json:"expiration_estimate_date"`
 	AmountReceived         *float64 `json:"amount_received"`
+	SmartContract          string   `json:"smart_contract"`
 	Network                string   `json:"network"`
 	NetworkPrecision       int      `json:"network_precision"`
+	TimeLimit              *string  `json:"time_limit"`
+	BurningPercent         *string  `json:"burning_percent"`
 	Type                   *string  `json:"type"`
 	ParentPaymentID        *string  `json:"parent_payment_id"`
 	PaymentExtraIDs        []any    `json:"payment_extra_ids"`
+	PayoutHash             *string  `json:"payout_hash"`
+	PayinHash              *string  `json:"payin_hash"`
+	Fee                    *Fee     `json:"fee"`
 }
 
+// Payout mirrors the NOWPayments withdrawal shape (Postman collection): ids and
+// amount are strings, status is UPPERCASE.
 type Payout struct {
-	ID                int64   `json:"id"`
-	BatchWithdrawalID int64   `json:"batch_withdrawal_id"`
+	ID                string  `json:"id"`
+	BatchWithdrawalID string  `json:"batch_withdrawal_id"`
 	Status            string  `json:"status"`
-	Address           string  `json:"address"`
+	Error             *string `json:"error"`
 	Currency          string  `json:"currency"`
-	Amount            float64 `json:"amount"`
-	Fee               float64 `json:"fee"`
+	Amount            string  `json:"amount"`
+	Address           string  `json:"address"`
+	Fee               *string `json:"fee"`
+	ExtraID           *string `json:"extra_id"`
+	Hash              *string `json:"hash"`
 	IPNCallbackURL    string  `json:"ipn_callback_url"`
+	PayoutDescription *string `json:"payout_description"`
+	IsRequestPayouts  bool    `json:"is_request_payouts"`
+	UniqueExternalID  *string `json:"unique_external_id"`
 	CreatedAt         string  `json:"created_at"`
-	UpdatedAt         string  `json:"updated_at"`
+	RequestedAt       *string `json:"requested_at"`
+	UpdatedAt         *string `json:"updated_at"`
 }
 
-// RunLifecycle advances waiting payments -> confirming -> paid and pending
-// payouts -> sending -> finished, firing signed webhooks on transitions.
+// RunLifecycle advances payments waiting -> confirming -> confirmed -> sending ->
+// finished and payouts CREATING -> SENDING -> FINISHED, firing signed webhooks.
 func RunLifecycle(store *Store, cfg Config, stop <-chan struct{}) {
 	tick := time.NewTicker(5 * time.Second)
 	defer tick.Stop()
@@ -64,6 +87,18 @@ func RunLifecycle(store *Store, cfg Config, stop <-chan struct{}) {
 			return
 		}
 	}
+}
+
+// toMap round-trips a struct through JSON so nested values (e.g. fee) become
+// maps, which keeps the deep-sorted IPN signature consistent.
+func toMap(v any) map[string]any {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return map[string]any{}
+	}
+	var m map[string]any
+	_ = json.Unmarshal(b, &m)
+	return m
 }
 
 func advancePayments(store *Store, cfg Config) {
@@ -79,42 +114,49 @@ func advancePayments(store *Store, cfg Config) {
 		age := time.Since(created)
 		next := p.PaymentStatus
 		switch p.PaymentStatus {
-		case "pending":
+		case "waiting":
 			if age >= cfg.AutoPayAfter {
-				next = "paid"
+				next = "finished"
+			} else if age >= 3*cfg.AutoPayAfter/4 {
+				next = "sending"
 			} else if age >= cfg.AutoPayAfter/2 {
-				next = "processing"
+				next = "confirmed"
+			} else if age >= cfg.AutoPayAfter/4 {
+				next = "confirming"
 			}
-		case "processing":
+		case "confirming":
+			if age >= cfg.AutoPayAfter/2 {
+				next = "confirmed"
+			}
+		case "confirmed":
+			if age >= 3*cfg.AutoPayAfter/4 {
+				next = "sending"
+			}
+		case "sending":
 			if age >= cfg.AutoPayAfter {
-				next = "paid"
+				next = "finished"
 			}
 		}
 		if next != p.PaymentStatus {
 			p.PaymentStatus = next
 			p.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-			if next == "paid" {
+			if next == "finished" {
 				p.ActuallyPaid = p.PayAmount
 				outcome := p.PayAmount
 				p.OutcomeAmount = &outcome
 				p.AmountReceived = &outcome
 				oc := p.PayCurrency
 				p.OutcomeCurrency = &oc
+				p.Fee = &Fee{Currency: p.PayCurrency}
+				ph := "hash"
+				p.PayoutHash = &ph
+				p.PayinHash = &ph
 			}
 			_ = store.Put("payment", itoa64(p.PaymentID), p)
 			if p.IPNCallbackURL != "" {
 				go func(pay Payment, st string) {
-					payload := map[string]any{
-						"payment_id":     pay.PaymentID,
-						"payment_status": st,
-						"pay_address":    pay.PayAddress,
-						"price_amount":   pay.PriceAmount,
-						"price_currency": pay.PriceCurrency,
-						"pay_amount":     pay.PayAmount,
-						"actually_paid":  pay.ActuallyPaid,
-						"pay_currency":   pay.PayCurrency,
-						"order_id":       pay.OrderID,
-					}
+					payload := toMap(pay)
+					payload["payment_status"] = st
 					if _, err := SendIPN(cfg.IPNSecret, pay.IPNCallbackURL, payload); err != nil {
 						log.Printf("ipn send failed: %v", err)
 					}
@@ -137,30 +179,25 @@ func advancePayouts(store *Store, cfg Config) {
 		next := p.Status
 		age := time.Since(created)
 		switch p.Status {
-		case "pending":
+		case "CREATING":
 			if age >= cfg.PayoutFinishAfter {
-				next = "finished"
+				next = "FINISHED"
 			} else if age >= cfg.PayoutFinishAfter/2 {
-				next = "sending"
+				next = "SENDING"
 			}
-		case "sending":
+		case "SENDING":
 			if age >= cfg.PayoutFinishAfter {
-				next = "finished"
+				next = "FINISHED"
 			}
 		}
 		if next != p.Status {
 			p.Status = next
-			p.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-			_ = store.Put("payout", itoa64(p.BatchWithdrawalID), p)
+			p.UpdatedAt = strPtr(time.Now().UTC().Format(time.RFC3339))
+			_ = store.Put("payout", p.ID, p)
 			if p.IPNCallbackURL != "" {
 				go func(po Payout, st string) {
-					payload := map[string]any{
-						"batch_withdrawal_id": po.BatchWithdrawalID,
-						"status":              st,
-						"address":             po.Address,
-						"currency":            po.Currency,
-						"amount":              po.Amount,
-					}
+					payload := toMap(po)
+					payload["status"] = st
 					_, _ = SendIPN(cfg.IPNSecret, po.IPNCallbackURL, payload)
 				}(p, next)
 			}

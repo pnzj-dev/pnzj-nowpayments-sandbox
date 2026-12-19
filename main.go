@@ -7,6 +7,7 @@ import (
 	"math/rand"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -144,7 +145,7 @@ func (s *Server) auth(c fiber.Ctx) error {
 	}
 	var in creds
 	_ = c.Bind().Body(&in)
-	token := signJWT(s.cfg.JWTSecret, time.Now().Add(24*time.Hour).Unix(), in.Email)
+	token := signJWT(s.cfg.JWTSecret, time.Now().Add(5*time.Minute).Unix(), in.Email)
 	return c.JSON(fiber.Map{"token": token})
 }
 
@@ -162,7 +163,8 @@ func (s *Server) minAmount(c fiber.Ctx) error {
 	to := c.Query("currency_to")
 	min, _ := s.data.SimulateQuote(from, to, 0)
 	return c.JSON(fiber.Map{
-		"currency_from": from, "currency_to": to, "min_amount": min, "fiat_equivalent": 0.5,
+		"currency_from": from, "currency_to": to, "min_amount": min,
+		"fiat_equivalent": min * usdRate(s.data.rates, from),
 	})
 }
 
@@ -193,6 +195,10 @@ func (s *Server) createPayment(c fiber.Ctx) error {
 	if invoiceID == "" {
 		invoiceID = str(in["iid"], "")
 	}
+	purchaseID := str(in["purchase_id"], "")
+	if purchaseID == "" {
+		purchaseID = itoa64(LargeID(parseInt64(s.store.NextID("purchase"))))
+	}
 	ptype := str(in["type"], "")
 	if ptype == "" {
 		if invoiceID != "" {
@@ -205,7 +211,7 @@ func (s *Server) createPayment(c fiber.Ctx) error {
 	p := Payment{
 		PaymentID:              LargeID(parseInt64(seq)),
 		InvoiceID:              strPtr(invoiceID),
-		PaymentStatus:          "pending",
+		PaymentStatus:          "waiting",
 		PayAddress:             Address(payCurrency),
 		PayinExtraID:           "",
 		PriceAmount:            priceAmount,
@@ -215,12 +221,13 @@ func (s *Server) createPayment(c fiber.Ctx) error {
 		PayCurrency:            payCurrency,
 		OrderID:                str(in["order_id"], ""),
 		OrderDescription:       str(in["order_description"], ""),
-		PurchaseID:             strPtr(in["purchase_id"]),
+		PurchaseID:             strPtr(purchaseID),
 		IPNCallbackURL:         str(in["ipn_callback_url"], ""),
 		CreatedAt:              now,
 		UpdatedAt:              now,
 		ValidUntil:             strPtr(expire),
 		ExpirationEstimateDate: expire,
+		SmartContract:          "",
 		Network:                Network(payCurrency),
 		NetworkPrecision:       8,
 		Type:                   strPtr(ptype),
@@ -281,7 +288,7 @@ func (s *Server) createInvoice(c fiber.Ctx) error {
 		"updated_at":           now,
 	}
 	_ = s.store.Put("invoice", itoa64(inv["id"].(int64)), inv)
-	return c.JSON(inv)
+	return c.Status(201).JSON(inv)
 }
 
 func (s *Server) balance(c fiber.Ctx) error {
@@ -291,6 +298,18 @@ func (s *Server) balance(c fiber.Ctx) error {
 }
 
 // ---- payouts ----
+
+// payouts returns all stored payouts.
+func (s *Server) payouts() []Payout {
+	out := []Payout{}
+	for _, raw := range s.store.List("payout") {
+		var p Payout
+		if jsonUnmarshal(raw, &p) == nil {
+			out = append(out, p)
+		}
+	}
+	return out
+}
 
 func (s *Server) createPayout(c fiber.Ctx) error {
 	var in struct {
@@ -302,23 +321,29 @@ func (s *Server) createPayout(c fiber.Ctx) error {
 		IPNCallbackURL string `json:"ipn_callback_url"`
 	}
 	_ = c.Bind().Body(&in)
-	seq := s.store.NextID("payout")
 	now := time.Now().UTC().Format(time.RFC3339)
-	addr, cur, amt := "", "", 0.0
-	if len(in.Withdrawals) > 0 {
-		addr, cur, amt = in.Withdrawals[0].Address, in.Withdrawals[0].Currency, in.Withdrawals[0].Amount
+	batchID := itoa64(LargeID(parseInt64(s.store.NextID("payout"))))
+
+	withdrawals := []Payout{}
+	for _, w := range in.Withdrawals {
+		p := Payout{
+			ID:                itoa64(LargeID(parseInt64(s.store.NextID("payout-id")))),
+			BatchWithdrawalID: batchID,
+			Status:            "WAITING",
+			Currency:          w.Currency,
+			Amount:            fstr(w.Amount),
+			Address:           w.Address,
+			IPNCallbackURL:    in.IPNCallbackURL,
+			CreatedAt:         now,
+		}
+		_ = s.store.Put("payout", p.ID, p)
+		withdrawals = append(withdrawals, p)
 	}
-	bid := LargeID(parseInt64(seq))
-	p := Payout{ID: bid, BatchWithdrawalID: bid, Status: "pending", Address: addr, Currency: cur, Amount: amt, Fee: 0.0001, IPNCallbackURL: in.IPNCallbackURL, CreatedAt: now, UpdatedAt: now}
-	_ = s.store.Put("payout", itoa64(p.BatchWithdrawalID), p)
-	return c.JSON(fiber.Map{"batch_withdrawal_id": p.BatchWithdrawalID, "status": p.Status})
+	return c.JSON(fiber.Map{"id": batchID, "withdrawals": withdrawals})
 }
 
 func (s *Server) verifyPayout(c fiber.Ctx) error {
-	var p Payout
-	if !s.store.Get("payout", c.Params("id"), &p) {
-		return c.Status(404).JSON(fiber.Map{"message": "Payout not found"})
-	}
+	id := c.Params("id")
 	var in struct {
 		VerificationCode string `json:"verification_code"`
 	}
@@ -331,9 +356,19 @@ func (s *Server) verifyPayout(c fiber.Ctx) error {
 		return c.Status(401).JSON(fiber.Map{"message": "Invalid verification code"})
 	}
 
-	p.Status = "sending"
-	_ = s.store.Put("payout", c.Params("id"), p)
-	return c.JSON(fiber.Map{"batch_withdrawal_id": p.BatchWithdrawalID, "status": "sending", "verified": true})
+	updated := false
+	for _, p := range s.payouts() {
+		if p.BatchWithdrawalID == id || p.ID == id {
+			p.Status = "CREATING"
+			p.UpdatedAt = strPtr(time.Now().UTC().Format(time.RFC3339))
+			_ = s.store.Put("payout", p.ID, p)
+			updated = true
+		}
+	}
+	if !updated {
+		return c.Status(404).JSON(fiber.Map{"message": "Payout not found"})
+	}
+	return c.JSON(fiber.Map{"batch_withdrawal_id": id, "status": "CREATING", "verified": true})
 }
 
 func (s *Server) getPayout(c fiber.Ctx) error {
@@ -341,15 +376,11 @@ func (s *Server) getPayout(c fiber.Ctx) error {
 	if !s.store.Get("payout", c.Params("id"), &p) {
 		return c.Status(404).JSON(fiber.Map{"message": "Payout not found"})
 	}
-	return c.JSON(p)
+	return c.JSON([]Payout{p})
 }
 
 func (s *Server) listPayouts(c fiber.Ctx) error {
-	items := []json.RawMessage{}
-	for _, raw := range s.store.List("payout") {
-		items = append(items, raw)
-	}
-	return c.JSON(fiber.Map{"data": rawSlice(items), "limit": len(items), "page": 0, "pagesCount": 1, "total": len(items)})
+	return c.JSON(fiber.Map{"payouts": s.payouts()})
 }
 
 func (s *Server) payoutFee(c fiber.Ctx) error {
@@ -370,13 +401,20 @@ func (s *Server) minPayoutAmount(c fiber.Ctx) error {
 }
 
 func (s *Server) cancelPayout(c fiber.Ctx) error {
-	var p Payout
-	if s.store.Get("payout", c.Params("id"), &p) {
-		p.Status = "cancelled"
-		_ = s.store.Put("payout", c.Params("id"), p)
-		return c.JSON(fiber.Map{"batch_withdrawal_id": p.BatchWithdrawalID, "status": "cancelled"})
+	id := c.Params("id")
+	updated := false
+	for _, p := range s.payouts() {
+		if p.BatchWithdrawalID == id || p.ID == id {
+			p.Status = "CANCELLED"
+			p.UpdatedAt = strPtr(time.Now().UTC().Format(time.RFC3339))
+			_ = s.store.Put("payout", p.ID, p)
+			updated = true
+		}
 	}
-	return c.Status(404).JSON(fiber.Map{"message": "Payout not found"})
+	if !updated {
+		return c.Status(404).JSON(fiber.Map{"message": "Payout not found"})
+	}
+	return c.JSON(fiber.Map{"batch_withdrawal_id": id, "status": "CANCELLED"})
 }
 
 // ---- subscriptions ----
@@ -527,6 +565,11 @@ func strPtr(v any) *string {
 		return &s
 	}
 	return nil
+}
+
+// fstr formats a float as a minimal decimal string (payout amounts are strings).
+func fstr(v float64) string {
+	return strconv.FormatFloat(v, 'f', -1, 64)
 }
 
 func num(v any) float64 {
