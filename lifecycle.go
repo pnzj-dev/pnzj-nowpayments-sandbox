@@ -5,36 +5,47 @@ import (
 	"time"
 )
 
-// Payment represents the simulated NOWPayments payment shape.
+// Payment represents the simulated NOWPayments payment shape (matches the SDK
+// Payment type field-for-field).
 type Payment struct {
-	PaymentID             int64   `json:"payment_id"`
-	InvoiceID             *string `json:"invoice_id"`
-	PaymentStatus         string  `json:"payment_status"`
-	PayAddress            string  `json:"pay_address"`
-	PayinExtraID          string  `json:"payin_extra_id"`
-	PriceAmount           float64 `json:"price_amount"`
-	PriceCurrency         string  `json:"price_currency"`
-	PayAmount             float64 `json:"pay_amount"`
-	ActuallyPaid          float64 `json:"actually_paid"`
-	ActuallyPaidAtFiat    float64 `json:"actually_paid_at_fiat"`
-	PayCurrency           string  `json:"pay_currency"`
-	OrderID               string  `json:"order_id"`
-	OrderDescription      string  `json:"order_description"`
-	IPNCallbackURL        string  `json:"ipn_callback_url"`
-	CreatedAt             string  `json:"created_at"`
-	UpdatedAt             string  `json:"updated_at"`
-	ExpirationEstimateDate string `json:"expiration_estimate_date"`
-	Network               string  `json:"network"`
-	NetworkPrecision      int     `json:"network_precision"`
+	PaymentID              int64    `json:"payment_id"`
+	InvoiceID              *string  `json:"invoice_id"`
+	PaymentStatus          string   `json:"payment_status"`
+	PayAddress             string   `json:"pay_address"`
+	PayinExtraID           string   `json:"payin_extra_id"`
+	PriceAmount            float64  `json:"price_amount"`
+	PriceCurrency          string   `json:"price_currency"`
+	PayAmount              float64  `json:"pay_amount"`
+	ActuallyPaid           float64  `json:"actually_paid"`
+	ActuallyPaidAtFiat     float64  `json:"actually_paid_at_fiat"`
+	PayCurrency            string   `json:"pay_currency"`
+	OrderID                string   `json:"order_id"`
+	OrderDescription       string   `json:"order_description"`
+	PurchaseID             *string  `json:"purchase_id"`
+	OutcomeAmount          *float64 `json:"outcome_amount"`
+	OutcomeCurrency        *string  `json:"outcome_currency"`
+	IPNCallbackURL         string   `json:"ipn_callback_url"`
+	CreatedAt              string   `json:"created_at"`
+	UpdatedAt              string   `json:"updated_at"`
+	ValidUntil             *string  `json:"valid_until"`
+	ExpirationEstimateDate string   `json:"expiration_estimate_date"`
+	AmountReceived         *float64 `json:"amount_received"`
+	Network                string   `json:"network"`
+	NetworkPrecision       int      `json:"network_precision"`
+	Type                   *string  `json:"type"`
+	ParentPaymentID        *string  `json:"parent_payment_id"`
+	PaymentExtraIDs        []any    `json:"payment_extra_ids"`
 }
 
 type Payout struct {
-	BatchWithdrawalID int64  `json:"batch_withdrawal_id"`
-	Status            string `json:"status"`
-	Address           string `json:"address"`
-	Currency          string `json:"currency"`
+	ID                int64   `json:"id"`
+	BatchWithdrawalID int64   `json:"batch_withdrawal_id"`
+	Status            string  `json:"status"`
+	Address           string  `json:"address"`
+	Currency          string  `json:"currency"`
 	Amount            float64 `json:"amount"`
-	IPNCallbackURL    string `json:"ipn_callback_url"`
+	Fee               float64 `json:"fee"`
+	IPNCallbackURL    string  `json:"ipn_callback_url"`
 	CreatedAt         string  `json:"created_at"`
 	UpdatedAt         string  `json:"updated_at"`
 }
@@ -68,13 +79,13 @@ func advancePayments(store *Store, cfg Config) {
 		age := time.Since(created)
 		next := p.PaymentStatus
 		switch p.PaymentStatus {
-		case "waiting":
+		case "pending":
 			if age >= cfg.AutoPayAfter {
 				next = "paid"
 			} else if age >= cfg.AutoPayAfter/2 {
-				next = "confirming"
+				next = "processing"
 			}
-		case "confirming":
+		case "processing":
 			if age >= cfg.AutoPayAfter {
 				next = "paid"
 			}
@@ -84,6 +95,11 @@ func advancePayments(store *Store, cfg Config) {
 			p.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 			if next == "paid" {
 				p.ActuallyPaid = p.PayAmount
+				outcome := p.PayAmount
+				p.OutcomeAmount = &outcome
+				p.AmountReceived = &outcome
+				oc := p.PayCurrency
+				p.OutcomeCurrency = &oc
 			}
 			_ = store.Put("payment", itoa64(p.PaymentID), p)
 			if p.IPNCallbackURL != "" {

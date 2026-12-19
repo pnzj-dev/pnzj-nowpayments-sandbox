@@ -68,8 +68,8 @@ func TestCreateAndGetPayment(t *testing.T) {
 	}
 	var p map[string]any
 	_ = json.Unmarshal(body, &p)
-	if p["payment_status"] != "waiting" {
-		t.Fatalf("expected waiting, got %v", p["payment_status"])
+	if p["payment_status"] != "pending" {
+		t.Fatalf("expected pending, got %v", p["payment_status"])
 	}
 	id := strconv.FormatInt(int64(p["payment_id"].(float64)), 10)
 	code, body = get(t, app, "/v1/payment/"+id)
@@ -79,6 +79,30 @@ func TestCreateAndGetPayment(t *testing.T) {
 	_ = json.Unmarshal(body, &p)
 	if p["order_id"] != "o-1" {
 		t.Fatalf("order_id mismatch: %v", p["order_id"])
+	}
+}
+
+func TestPaymentMatchesSdkShape(t *testing.T) {
+	app, _, _ := newTestServer(t)
+	code, body := post(t, app, "/v1/payment", `{"price_amount":10,"price_currency":"usd","pay_currency":"btc","purchase_id":"p-1"}`)
+	if code != 200 {
+		t.Fatalf("create payment status=%d body=%s", code, body)
+	}
+	var p map[string]any
+	_ = json.Unmarshal(body, &p)
+	for _, f := range []string{
+		"purchase_id", "outcome_amount", "outcome_currency", "valid_until",
+		"amount_received", "type", "parent_payment_id", "payment_extra_ids",
+	} {
+		if _, ok := p[f]; !ok {
+			t.Fatalf("payment response missing SDK field %q: %s", f, body)
+		}
+	}
+	if p["purchase_id"] != "p-1" {
+		t.Fatalf("purchase_id not echoed: %v", p["purchase_id"])
+	}
+	if p["type"] != "standard" {
+		t.Fatalf("expected type=standard, got %v", p["type"])
 	}
 }
 

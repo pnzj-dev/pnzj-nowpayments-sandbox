@@ -77,7 +77,9 @@ func main() {
 	api.Post("/subscriptions/plans", s.bearerAuth, s.createPlan)
 	api.Patch("/subscriptions/plans/:id", s.bearerAuth, s.updatePlan)
 	api.Get("/subscriptions/plans/:id", s.bearerAuth, s.getPlan)
+	api.Patch("/subscriptions/plans/:id", s.bearerAuth, s.updatePlan)
 	api.Get("/subscriptions/:id", s.getSubscription)
+	api.Delete("/subscriptions/:id", s.cancelSubscription)
 	api.Delete("/subscriptions/:id", s.cancelSubscription)
 
 	api.Post("/sub-partner/balance", s.createSubPartnerAccount)
@@ -160,7 +162,7 @@ func (s *Server) minAmount(c fiber.Ctx) error {
 	to := c.Query("currency_to")
 	min, _ := s.data.SimulateQuote(from, to, 0)
 	return c.JSON(fiber.Map{
-		"currency_from": from, "currency_to": to, "min_amount": min,
+		"currency_from": from, "currency_to": to, "min_amount": min, "fiat_equivalent": 0.5,
 	})
 }
 
@@ -186,24 +188,42 @@ func (s *Server) createPayment(c fiber.Ctx) error {
 	payCurrency := str(in["pay_currency"], "btc")
 	priceAmount := num(in["price_amount"])
 	_, payAmount := s.data.SimulateQuote(str(in["price_currency"], "usd"), payCurrency, priceAmount)
+
+	invoiceID := str(in["invoice_id"], "")
+	if invoiceID == "" {
+		invoiceID = str(in["iid"], "")
+	}
+	ptype := str(in["type"], "")
+	if ptype == "" {
+		if invoiceID != "" {
+			ptype = "invoice"
+		} else {
+			ptype = "standard"
+		}
+	}
+
 	p := Payment{
-		PaymentID:             LargeID(parseInt64(seq)),
-		PaymentStatus:         "waiting",
-		PayAddress:            Address(payCurrency),
-		PayinExtraID:          "",
-		PriceAmount:           priceAmount,
-		PriceCurrency:         str(in["price_currency"], "usd"),
-		PayAmount:             payAmount,
-		ActuallyPaid:          0,
-		PayCurrency:           payCurrency,
-		OrderID:               str(in["order_id"], ""),
-		OrderDescription:      str(in["order_description"], ""),
-		IPNCallbackURL:        str(in["ipn_callback_url"], ""),
-		CreatedAt:             now,
-		UpdatedAt:             now,
+		PaymentID:              LargeID(parseInt64(seq)),
+		InvoiceID:              strPtr(invoiceID),
+		PaymentStatus:          "pending",
+		PayAddress:             Address(payCurrency),
+		PayinExtraID:           "",
+		PriceAmount:            priceAmount,
+		PriceCurrency:          str(in["price_currency"], "usd"),
+		PayAmount:              payAmount,
+		ActuallyPaid:           0,
+		PayCurrency:            payCurrency,
+		OrderID:                str(in["order_id"], ""),
+		OrderDescription:       str(in["order_description"], ""),
+		PurchaseID:             strPtr(in["purchase_id"]),
+		IPNCallbackURL:         str(in["ipn_callback_url"], ""),
+		CreatedAt:              now,
+		UpdatedAt:              now,
+		ValidUntil:             strPtr(expire),
 		ExpirationEstimateDate: expire,
-		Network:               Network(payCurrency),
-		NetworkPrecision:      8,
+		Network:                Network(payCurrency),
+		NetworkPrecision:       8,
+		Type:                   strPtr(ptype),
 	}
 	_ = s.store.Put("payment", itoa64(p.PaymentID), p)
 	return c.JSON(p)
@@ -242,19 +262,23 @@ func (s *Server) createInvoice(c fiber.Ctx) error {
 	token := TokenID()
 	now := time.Now().UTC().Format(time.RFC3339)
 	inv := fiber.Map{
-		"id":                LargeID(parseInt64(seq)),
-		"token_id":          token,
-		"order_id":          str(in["order_id"], ""),
-		"order_description": str(in["order_description"], ""),
-		"price_amount":      num(in["price_amount"]),
-		"price_currency":    str(in["price_currency"], "usd"),
-		"pay_currency":      str(in["pay_currency"], "btc"),
-		"ipn_callback_url":  str(in["ipn_callback_url"], ""),
-		"invoice_url":       fmt.Sprintf("%s/payment/?iid=%s", s.cfg.BaseURL, token),
-		"success_url":       str(in["success_url"], ""),
-		"cancel_url":        str(in["cancel_url"], ""),
-		"created_at":        now,
-		"updated_at":        now,
+		"id":                   LargeID(parseInt64(seq)),
+		"token_id":             token,
+		"order_id":             str(in["order_id"], ""),
+		"order_description":    str(in["order_description"], ""),
+		"price_amount":         num(in["price_amount"]),
+		"price_currency":       str(in["price_currency"], "usd"),
+		"pay_currency":         str(in["pay_currency"], "btc"),
+		"ipn_callback_url":     str(in["ipn_callback_url"], ""),
+		"invoice_url":          fmt.Sprintf("%s/payment/?iid=%s", s.cfg.BaseURL, token),
+		"success_url":          str(in["success_url"], ""),
+		"cancel_url":           str(in["cancel_url"], ""),
+		"partially_paid_url":   str(in["partially_paid_url"], ""),
+		"payout_currency":      str(in["payout_currency"], ""),
+		"is_fixed_rate":        in["is_fixed_rate"] == true,
+		"is_fee_paid_by_user":  in["is_fee_paid_by_user"] == true,
+		"created_at":           now,
+		"updated_at":           now,
 	}
 	_ = s.store.Put("invoice", itoa64(inv["id"].(int64)), inv)
 	return c.JSON(inv)
@@ -284,7 +308,8 @@ func (s *Server) createPayout(c fiber.Ctx) error {
 	if len(in.Withdrawals) > 0 {
 		addr, cur, amt = in.Withdrawals[0].Address, in.Withdrawals[0].Currency, in.Withdrawals[0].Amount
 	}
-	p := Payout{BatchWithdrawalID: LargeID(parseInt64(seq)), Status: "pending", Address: addr, Currency: cur, Amount: amt, IPNCallbackURL: in.IPNCallbackURL, CreatedAt: now, UpdatedAt: now}
+	bid := LargeID(parseInt64(seq))
+	p := Payout{ID: bid, BatchWithdrawalID: bid, Status: "pending", Address: addr, Currency: cur, Amount: amt, Fee: 0.0001, IPNCallbackURL: in.IPNCallbackURL, CreatedAt: now, UpdatedAt: now}
 	_ = s.store.Put("payout", itoa64(p.BatchWithdrawalID), p)
 	return c.JSON(fiber.Map{"batch_withdrawal_id": p.BatchWithdrawalID, "status": p.Status})
 }
@@ -320,7 +345,11 @@ func (s *Server) getPayout(c fiber.Ctx) error {
 }
 
 func (s *Server) listPayouts(c fiber.Ctx) error {
-	return c.JSON(fiber.Map{"payouts": rawSlice(s.store.List("payout"))})
+	items := []json.RawMessage{}
+	for _, raw := range s.store.List("payout") {
+		items = append(items, raw)
+	}
+	return c.JSON(fiber.Map{"data": rawSlice(items), "limit": len(items), "page": 0, "pagesCount": 1, "total": len(items)})
 }
 
 func (s *Server) payoutFee(c fiber.Ctx) error {
@@ -490,6 +519,14 @@ func str(v any, def string) string {
 		return s
 	}
 	return def
+}
+
+// strPtr returns a *string for a non-empty value, else nil (marshals to null).
+func strPtr(v any) *string {
+	if s, ok := v.(string); ok && s != "" {
+		return &s
+	}
+	return nil
 }
 
 func num(v any) float64 {
