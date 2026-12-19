@@ -294,6 +294,18 @@ func (s *Server) verifyPayout(c fiber.Ctx) error {
 	if !s.store.Get("payout", c.Params("id"), &p) {
 		return c.Status(404).JSON(fiber.Map{"message": "Payout not found"})
 	}
+	var in struct {
+		VerificationCode string `json:"verification_code"`
+	}
+	_ = c.Bind().Body(&in)
+
+	if s.cfg.TOTPSecret == "" {
+		return c.Status(400).JSON(fiber.Map{"message": "2FA not configured on this sandbox"})
+	}
+	if !validateTotpCode(s.cfg.TOTPSecret, in.VerificationCode) {
+		return c.Status(401).JSON(fiber.Map{"message": "Invalid verification code"})
+	}
+
 	p.Status = "sending"
 	_ = s.store.Put("payout", c.Params("id"), p)
 	return c.JSON(fiber.Map{"batch_withdrawal_id": p.BatchWithdrawalID, "status": "sending", "verified": true})

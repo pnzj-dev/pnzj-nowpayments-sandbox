@@ -20,6 +20,7 @@ type Config struct {
 	DBPath              string
 	BaseURL             string
 	JWTSecret           string
+	TOTPSecret          string
 	APIKeys             []string
 	FixedRateCurrencies []string
 }
@@ -62,6 +63,7 @@ func LoadConfig() Config {
 		DBPath:            env("DB_PATH", "./sandbox.db"),
 		BaseURL:           env("BASE_URL", "http://localhost:8787"),
 		JWTSecret:         env("JWT_SECRET", "sandbox-jwt-secret"),
+		TOTPSecret:        env("TOTP_SECRET", ""),
 		APIKeys:           splitCSV(env("API_KEYS", "")),
 	}
 }
