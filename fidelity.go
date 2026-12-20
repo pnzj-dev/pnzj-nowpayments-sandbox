@@ -69,6 +69,17 @@ func Network(currency string) string {
 	}
 }
 
+// TxHash returns a plausible on-chain transaction hash for a currency (EVM
+// chains get a 0x prefix, others a bare 64-hex digest).
+func TxHash(currency string) string {
+	switch currency {
+	case "eth", "usdc", "usdterc20", "usdcbase", "ethbsc", "bnb":
+		return "0x" + hexChars(64)
+	default:
+		return hexChars(64)
+	}
+}
+
 // LargeID returns a realistic 10-digit payment/invoice/payout id.
 func LargeID(seq int64) int64 {
 	base := int64(5_000_000_000) + int64(mrand.Intn(1_000_000_000))

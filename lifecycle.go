@@ -193,6 +193,12 @@ func advancePayouts(store *Store, cfg Config) {
 		if next != p.Status {
 			p.Status = next
 			p.UpdatedAt = strPtr(time.Now().UTC().Format(time.RFC3339))
+			if next == "SENDING" || next == "FINISHED" {
+				if p.Hash == nil {
+					h := TxHash(p.Currency)
+					p.Hash = &h
+				}
+			}
 			_ = store.Put("payout", p.ID, p)
 			if p.IPNCallbackURL != "" {
 				go func(po Payout, st string) {
