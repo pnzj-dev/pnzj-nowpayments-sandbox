@@ -34,6 +34,7 @@ func newTestServer(t *testing.T) (*fiber.App, *Store, Config) {
 	app.Get("/v1/payment", s.listPayments)
 	app.Post("/v1/payout", s.createPayout)
 	app.Get("/v1/payout", s.listPayouts)
+	app.Get("/v1/payout/:id", s.getPayout)
 	return app, store, cfg
 }
 
@@ -133,6 +134,67 @@ func TestCreatePayoutMatchesPostman(t *testing.T) {
 	}
 	if w["status"] != "WAITING" {
 		t.Fatalf("withdrawal status should be WAITING, got %v", w["status"])
+	}
+}
+
+func TestCreatePayoutEchoesUniqueExternalID(t *testing.T) {
+	app, _, _ := newTestServer(t)
+	code, body := post(t, app, "/v1/payout", `{"withdrawals":[{"address":"TAddr","currency":"trx","amount":200,"unique_external_id":"ext-123"}]}`)
+	if code != 200 {
+		t.Fatalf("create payout status=%d body=%s", code, body)
+	}
+	var r map[string]any
+	_ = json.Unmarshal(body, &r)
+	w := r["withdrawals"].([]any)[0].(map[string]any)
+	if w["unique_external_id"] != "ext-123" {
+		t.Fatalf("unique_external_id not echoed: %v", w["unique_external_id"])
+	}
+}
+
+func TestCreatePayoutDedupeOnUniqueExternalID(t *testing.T) {
+	app, _, _ := newTestServer(t)
+	body1 := `{"withdrawals":[{"address":"TAddr","currency":"trx","amount":200,"unique_external_id":"ext-123"}]}`
+	_, b1 := post(t, app, "/v1/payout", body1)
+	var r1 map[string]any
+	_ = json.Unmarshal(b1, &r1)
+	id1 := r1["id"].(string)
+
+	_, b2 := post(t, app, "/v1/payout", body1)
+	var r2 map[string]any
+	_ = json.Unmarshal(b2, &r2)
+	if r2["id"] != id1 {
+		t.Fatalf("duplicate payout created a new batch: %v != %v", r2["id"], id1)
+	}
+}
+
+func TestGetPayoutByBatchID(t *testing.T) {
+	app, _, _ := newTestServer(t)
+	_, b := post(t, app, "/v1/payout", `{"withdrawals":[{"address":"TAddr","currency":"trx","amount":200}]}`)
+	var r map[string]any
+	_ = json.Unmarshal(b, &r)
+	batchID := r["id"].(string)
+	wid := r["withdrawals"].([]any)[0].(map[string]any)["id"].(string)
+
+	// by batch id → the withdrawals array
+	code, body := get(t, app, "/v1/payout/"+batchID)
+	if code != 200 {
+		t.Fatalf("get payout by batch id status=%d body=%s", code, body)
+	}
+	var arr []map[string]any
+	_ = json.Unmarshal(body, &arr)
+	if len(arr) != 1 || arr[0]["id"] != wid {
+		t.Fatalf("get payout by batch id returned wrong withdrawals: %s", body)
+	}
+
+	// by withdrawal id (fallback) → single-element array
+	code2, body2 := get(t, app, "/v1/payout/"+wid)
+	if code2 != 200 {
+		t.Fatalf("get payout by withdrawal id status=%d body=%s", code2, body2)
+	}
+	var arr2 []map[string]any
+	_ = json.Unmarshal(body2, &arr2)
+	if len(arr2) != 1 || arr2[0]["id"] != wid {
+		t.Fatalf("get payout by withdrawal id returned wrong result: %s", body2)
 	}
 }
 

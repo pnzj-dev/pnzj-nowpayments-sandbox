@@ -314,13 +314,29 @@ func (s *Server) payouts() []Payout {
 func (s *Server) createPayout(c fiber.Ctx) error {
 	var in struct {
 		Withdrawals []struct {
-			Address  string  `json:"address"`
-			Currency string  `json:"currency"`
-			Amount   float64 `json:"amount"`
+			Address           string  `json:"address"`
+			Currency          string  `json:"currency"`
+			Amount            float64 `json:"amount"`
+			ExtraID           string  `json:"extra_id"`
+			UniqueExternalID  string  `json:"unique_external_id"`
+			PayoutDescription string  `json:"payout_description"`
 		} `json:"withdrawals"`
-		IPNCallbackURL string `json:"ipn_callback_url"`
+		IPNCallbackURL    string `json:"ipn_callback_url"`
+		PayoutDescription string `json:"payout_description"`
 	}
 	_ = c.Bind().Body(&in)
+
+	// Idempotency: if any withdrawal repeats an existing unique_external_id,
+	// return that batch instead of creating a duplicate (prevents paying twice).
+	for _, w := range in.Withdrawals {
+		if w.UniqueExternalID == "" {
+			continue
+		}
+		if existing, ok := s.findPayoutByExternalID(w.UniqueExternalID); ok {
+			return c.JSON(fiber.Map{"id": existing.BatchWithdrawalID, "withdrawals": s.payoutsByBatch(existing.BatchWithdrawalID)})
+		}
+	}
+
 	now := time.Now().UTC().Format(time.RFC3339)
 	batchID := itoa64(LargeID(parseInt64(s.store.NextID("payout"))))
 
@@ -333,6 +349,9 @@ func (s *Server) createPayout(c fiber.Ctx) error {
 			Currency:          w.Currency,
 			Amount:            fstr(w.Amount),
 			Address:           w.Address,
+			ExtraID:           strPtr(w.ExtraID),
+			UniqueExternalID:  strPtr(w.UniqueExternalID),
+			PayoutDescription: strPtr(str(w.PayoutDescription, in.PayoutDescription)),
 			IPNCallbackURL:    in.IPNCallbackURL,
 			CreatedAt:         now,
 		}
@@ -340,6 +359,27 @@ func (s *Server) createPayout(c fiber.Ctx) error {
 		withdrawals = append(withdrawals, p)
 	}
 	return c.JSON(fiber.Map{"id": batchID, "withdrawals": withdrawals})
+}
+
+// findPayoutByExternalID returns the payout with the given unique_external_id.
+func (s *Server) findPayoutByExternalID(id string) (Payout, bool) {
+	for _, p := range s.payouts() {
+		if p.UniqueExternalID != nil && *p.UniqueExternalID == id {
+			return p, true
+		}
+	}
+	return Payout{}, false
+}
+
+// payoutsByBatch returns all withdrawals belonging to a batch id.
+func (s *Server) payoutsByBatch(batchID string) []Payout {
+	out := []Payout{}
+	for _, p := range s.payouts() {
+		if p.BatchWithdrawalID == batchID {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func (s *Server) verifyPayout(c fiber.Ctx) error {
@@ -372,11 +412,17 @@ func (s *Server) verifyPayout(c fiber.Ctx) error {
 }
 
 func (s *Server) getPayout(c fiber.Ctx) error {
-	var p Payout
-	if !s.store.Get("payout", c.Params("id"), &p) {
-		return c.Status(404).JSON(fiber.Map{"message": "Payout not found"})
+	id := c.Params("id")
+	// Primary: the batch id from the create response → all its withdrawals.
+	if batch := s.payoutsByBatch(id); len(batch) > 0 {
+		return c.JSON(batch)
 	}
-	return c.JSON([]Payout{p})
+	// Fallback: accept a withdrawal id → that single withdrawal.
+	var p Payout
+	if s.store.Get("payout", id, &p) {
+		return c.JSON([]Payout{p})
+	}
+	return c.Status(404).JSON(fiber.Map{"message": "Payout not found"})
 }
 
 func (s *Server) listPayouts(c fiber.Ctx) error {
